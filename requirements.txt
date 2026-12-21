@@ -1,0 +1,6 @@
+# Local tests and CI. Glue provides Spark itself.
+pyspark>=3.5,<5
+pandas>=2.0
+pyarrow>=14
+pytest>=8
+boto3>=1.34

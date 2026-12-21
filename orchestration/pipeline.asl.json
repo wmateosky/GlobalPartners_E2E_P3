@@ -1,0 +1,93 @@
+{
+  "Comment": "GlobalPartners daily pipeline: ingest -> clean -> metrics -> Athena check. Alerts by SNS on failure.",
+  "StartAt": "SetDefaults",
+  "States": {
+    "SetDefaults": {
+      "Type": "Pass",
+      "Comment": "Input may set days_back. Default \"0\" rebuilds all days; the daily schedule sends \"3\".",
+      "Parameters": {
+        "config.$": "States.JsonMerge(States.StringToJson('{\"days_back\":\"0\"}'), $, false)"
+      },
+      "OutputPath": "$.config",
+      "Next": "Ingest"
+    },
+    "Ingest": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": { "JobName": "globalpartners-ingest" },
+      "ResultPath": null,
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 60, "MaxAttempts": 2, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }],
+      "Next": "Clean"
+    },
+    "Clean": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": { "JobName": "globalpartners-clean" },
+      "ResultPath": null,
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 60, "MaxAttempts": 2, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }],
+      "Next": "Metrics"
+    },
+    "Metrics": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "globalpartners-metrics",
+        "Arguments": { "--days_back.$": "$.days_back" }
+      },
+      "ResultPath": null,
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 60, "MaxAttempts": 2, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }],
+      "Next": "RunCheck"
+    },
+    "RunCheck": {
+      "Type": "Task",
+      "Comment": "Gold tables must have rows, and sales_daily must reconcile to location_daily.",
+      "Resource": "arn:aws:states:::athena:startQueryExecution.sync",
+      "Parameters": {
+        "QueryString": "SELECT CASE WHEN (SELECT COUNT(*) FROM globalpartners.location_daily) > 0 AND (SELECT SUM(revenue) FROM globalpartners.location_daily) = (SELECT SUM(revenue) FROM globalpartners.sales_daily) THEN 'PASS' ELSE 'FAIL' END AS result",
+        "WorkGroup": "primary",
+        "ResultConfiguration": { "OutputLocation": "s3://${BUCKET}/athena-results/" }
+      },
+      "ResultSelector": { "id.$": "$.QueryExecution.QueryExecutionId" },
+      "ResultPath": "$.check",
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 30, "MaxAttempts": 2, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }],
+      "Next": "ReadCheck"
+    },
+    "ReadCheck": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::athena:getQueryResults",
+      "Parameters": { "QueryExecutionId.$": "$.check.id" },
+      "ResultSelector": { "result.$": "$.ResultSet.Rows[1].Data[0].VarCharValue" },
+      "ResultPath": "$.check",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }],
+      "Next": "CheckPassed"
+    },
+    "CheckPassed": {
+      "Type": "Choice",
+      "Choices": [{ "Variable": "$.check.result", "StringEquals": "PASS", "Next": "Succeeded" }],
+      "Default": "CheckFailed"
+    },
+    "CheckFailed": {
+      "Type": "Pass",
+      "Parameters": { "Error": "DataCheckFailed", "Cause": "Gold tables are empty or their revenue totals do not match." },
+      "ResultPath": "$.error",
+      "Next": "NotifyFailure"
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TOPIC_ARN}",
+        "Subject": "GlobalPartners pipeline failed",
+        "Message.$": "States.Format('Run {} failed.\n\nError: {}\n\nOpen Step Functions in the AWS Console to see which step failed. Every job is safe to rerun.', $$.Execution.Id, States.JsonToString($.error))"
+      },
+      "ResultPath": null,
+      "Next": "Failed"
+    },
+    "Failed": { "Type": "Fail", "Error": "PipelineFailed", "Cause": "See the SNS email or the failed step." },
+    "Succeeded": { "Type": "Succeed" }
+  }
+}
